@@ -66,8 +66,8 @@ namespace etl
   {
   };
 #if ETL_USING_STL && ETL_USING_CPP11
-  template <typename T, size_t N>
-  struct is_std_array<std::array<T, N>> : etl::true_type
+  template <typename T, size_t Index>
+  struct is_std_array<std::array<T, Index>> : etl::true_type
   {
   };
 #endif
@@ -88,8 +88,8 @@ namespace etl
   struct is_etl_array : etl::false_type
   {
   };
-  template <typename T, size_t N>
-  struct is_etl_array<etl::array<T, N> > : etl::true_type
+  template <typename T, size_t Index>
+  struct is_etl_array<etl::array<T, Index> > : etl::true_type
   {
   };
   template <typename T>
@@ -211,6 +211,7 @@ namespace etl
     typedef T                                element_type;
     typedef typename etl::remove_cv<T>::type value_type;
     typedef size_t                           size_type;
+    typedef ptrdiff_t                        difference_type;
     typedef T&                               reference;
     typedef const T&                         const_reference;
     typedef T*                               pointer;
@@ -248,7 +249,7 @@ namespace etl
     /// Construct from iterator + size
     //*************************************************************************
     template <typename TIterator>
-    explicit ETL_CONSTEXPR14 span(const TIterator begin_, const size_t size_) ETL_NOEXCEPT_IF(ETL_NOT_USING_EXCEPTIONS)
+    explicit ETL_CONSTEXPR14 span(const TIterator begin_, const size_t size_)
       : pbegin(etl::to_address(begin_))
     {
       ETL_ASSERT(size_ == Extent, ETL_ERROR(span_size_mismatch));
@@ -260,7 +261,7 @@ namespace etl
     //*************************************************************************
     template <typename TIteratorBegin, typename TIteratorEnd>
     ETL_CONSTEXPR14 span(const TIteratorBegin begin_, const TIteratorEnd end_,
-                   typename etl::enable_if< !etl::is_integral<TIteratorEnd>::value, void>::type* = 0) ETL_NOEXCEPT_IF(ETL_NOT_USING_EXCEPTIONS)
+                   typename etl::enable_if< !etl::is_integral<TIteratorEnd>::value, void>::type* = 0)
       : pbegin(etl::to_address(begin_))
     {
       ETL_ASSERT(etl::distance(begin_, end_) == Extent, ETL_ERROR(span_size_mismatch));
@@ -292,7 +293,7 @@ namespace etl
                        && etl::is_convertible< decltype(etl::declval< typename etl::remove_reference<TContainer>::type&>().data()), pointer>::value
                        && etl::is_same< typename etl::remove_cv<T>::type,
                                         typename etl::remove_cv<typename etl::remove_reference< TContainer>::type::value_type>::type>::value,
-                     void>::type* = 0) ETL_NOEXCEPT_IF(ETL_NOT_USING_EXCEPTIONS)
+                     void>::type* = 0)
       : pbegin(a.data())
     {
       ETL_ASSERT(a.size() == Extent, ETL_ERROR(span_size_mismatch));
@@ -385,14 +386,6 @@ namespace etl
     template <typename U, size_t Size>
     span(std::array<U, Size>&&) = delete;
 #endif
-
-    //*************************************************************************
-    /// Copy constructor
-    //*************************************************************************
-    ETL_CONSTEXPR span(const span& other) ETL_NOEXCEPT
-      : pbegin(other.pbegin)
-    {
-    }
 
     //*************************************************************************
     /// Copy constructor
@@ -583,15 +576,6 @@ namespace etl
     }
 
     //*************************************************************************
-    /// Assign from a span.
-    //*************************************************************************
-    ETL_CONSTEXPR14 span& operator=(const span& other) ETL_NOEXCEPT
-    {
-      pbegin = other.pbegin;
-      return *this;
-    }
-
-    //*************************************************************************
     /// Returns a reference to the value at index 'i'.
     //*************************************************************************
     ETL_NODISCARD ETL_CONSTEXPR14 reference at(size_t i)
@@ -643,8 +627,7 @@ namespace etl
     /// Obtains a span that is a view over the first count elements of this
     /// span.
     //*************************************************************************
-    ETL_NODISCARD ETL_CONSTEXPR etl::span<element_type, etl::dynamic_extent> first(size_t count) const
-      ETL_NOEXCEPT_IF(ETL_NOT_USING_EXCEPTIONS || ETL_NOT_CHECKING_EXTRA)
+    ETL_NODISCARD ETL_CONSTEXPR etl::span<element_type, etl::dynamic_extent> first(size_t count) const ETL_NOEXCEPT_IF(ETL_NOT_CHECKING_EXTRA)
     {
 #if ETL_USING_CPP11 && ETL_NOT_USING_CPP14 && ETL_USING_EXCEPTIONS && ETL_CHECKING_EXTRA
       return count <= size() ? etl::span<element_type, etl::dynamic_extent>(pbegin, pbegin + count) : throw(ETL_ERROR(span_out_of_range));
@@ -671,8 +654,7 @@ namespace etl
     //*************************************************************************
     /// Obtains a span that is a view over the last count elements of this span.
     //*************************************************************************
-    ETL_NODISCARD ETL_CONSTEXPR etl::span<element_type, etl::dynamic_extent> last(size_t count) const
-      ETL_NOEXCEPT_IF(ETL_NOT_USING_EXCEPTIONS || ETL_NOT_CHECKING_EXTRA)
+    ETL_NODISCARD ETL_CONSTEXPR etl::span<element_type, etl::dynamic_extent> last(size_t count) const ETL_NOEXCEPT_IF(ETL_NOT_CHECKING_EXTRA)
     {
 #if ETL_USING_CPP11 && ETL_NOT_USING_CPP14 && ETL_USING_EXCEPTIONS && ETL_CHECKING_EXTRA
       return count <= size() ? etl::span<element_type, etl::dynamic_extent>((pbegin + Extent) - count, (pbegin + Extent))
@@ -734,7 +716,7 @@ namespace etl
     /// elements of this span.
     //*************************************************************************
     ETL_NODISCARD ETL_CONSTEXPR etl::span<element_type, etl::dynamic_extent> subspan(size_t offset, size_t count = etl::dynamic_extent) const
-      ETL_NOEXCEPT_IF(ETL_NOT_USING_EXCEPTIONS || ETL_NOT_CHECKING_EXTRA)
+      ETL_NOEXCEPT_IF(ETL_NOT_CHECKING_EXTRA)
     {
 #if ETL_USING_CPP11 && ETL_NOT_USING_CPP14 && ETL_USING_EXCEPTIONS && ETL_CHECKING_EXTRA
       return (offset <= size()) && (count != etl::dynamic_extent ? count <= (size() - offset) : true)
@@ -788,6 +770,7 @@ namespace etl
     typedef T                                element_type;
     typedef typename etl::remove_cv<T>::type value_type;
     typedef size_t                           size_type;
+    typedef ptrdiff_t                        difference_type;
     typedef T&                               reference;
     typedef const T&                         const_reference;
     typedef T*                               pointer;
@@ -982,15 +965,6 @@ namespace etl
     //*************************************************************************
     /// Copy constructor
     //*************************************************************************
-    ETL_CONSTEXPR span(const span& other) ETL_NOEXCEPT
-      : pbegin(other.pbegin)
-      , pend(other.pend)
-    {
-    }
-
-    //*************************************************************************
-    /// Copy constructor
-    //*************************************************************************
     template <typename U, size_t Size>
     ETL_CONSTEXPR span(const etl::span<U, Size>& other) ETL_NOEXCEPT
       : pbegin(other.data())
@@ -1001,7 +975,7 @@ namespace etl
     //*************************************************************************
     /// Returns a reference to the first element.
     //*************************************************************************
-    ETL_NODISCARD ETL_CONSTEXPR reference front() const ETL_NOEXCEPT_IF(ETL_NOT_USING_EXCEPTIONS || ETL_NOT_CHECKING_EXTRA)
+    ETL_NODISCARD ETL_CONSTEXPR reference front() const ETL_NOEXCEPT_IF(ETL_NOT_CHECKING_EXTRA)
     {
 #if ETL_USING_CPP11 && ETL_NOT_USING_CPP14 && ETL_USING_EXCEPTIONS && ETL_CHECKING_EXTRA
       return size() > 0 ? *pbegin : throw(ETL_ERROR(span_out_of_range));
@@ -1015,7 +989,7 @@ namespace etl
     //*************************************************************************
     /// Returns a reference to the last element.
     //*************************************************************************
-    ETL_NODISCARD ETL_CONSTEXPR reference back() const ETL_NOEXCEPT_IF(ETL_NOT_USING_EXCEPTIONS || ETL_NOT_CHECKING_EXTRA)
+    ETL_NODISCARD ETL_CONSTEXPR reference back() const ETL_NOEXCEPT_IF(ETL_NOT_CHECKING_EXTRA)
     {
 #if ETL_USING_CPP11 && ETL_NOT_USING_CPP14 && ETL_USING_EXCEPTIONS && ETL_CHECKING_EXTRA
       return size() > 0 ? *(pend - 1) : throw(ETL_ERROR(span_out_of_range));
@@ -1147,16 +1121,6 @@ namespace etl
     }
 
     //*************************************************************************
-    /// Assign from a span.
-    //*************************************************************************
-    ETL_CONSTEXPR14 span& operator=(const span& other) ETL_NOEXCEPT
-    {
-      pbegin = other.pbegin;
-      pend   = other.pend;
-      return *this;
-    }
-
-    //*************************************************************************
     /// Returns a reference to the value at index 'i'.
     //*************************************************************************
     ETL_NODISCARD ETL_CONSTEXPR14 reference at(size_t i)
@@ -1195,7 +1159,7 @@ namespace etl
     /// span.
     //*************************************************************************
     template <size_t COUNT>
-    ETL_NODISCARD ETL_CONSTEXPR etl::span<element_type, COUNT> first() const ETL_NOEXCEPT_IF(ETL_NOT_USING_EXCEPTIONS || ETL_NOT_CHECKING_EXTRA)
+    ETL_NODISCARD ETL_CONSTEXPR etl::span<element_type, COUNT> first() const ETL_NOEXCEPT_IF(ETL_NOT_CHECKING_EXTRA)
     {
 #if ETL_USING_CPP11 && ETL_NOT_USING_CPP14 && ETL_USING_EXCEPTIONS && ETL_CHECKING_EXTRA
       return COUNT <= size() ? etl::span<element_type, COUNT>(pbegin, pbegin + COUNT) : throw(ETL_ERROR(span_out_of_range));
@@ -1210,8 +1174,7 @@ namespace etl
     /// Obtains a span that is a view over the first count elements of this
     /// span.
     //*************************************************************************
-    ETL_NODISCARD ETL_CONSTEXPR etl::span<element_type, etl::dynamic_extent> first(size_t count) const
-      ETL_NOEXCEPT_IF(ETL_NOT_USING_EXCEPTIONS || ETL_NOT_CHECKING_EXTRA)
+    ETL_NODISCARD ETL_CONSTEXPR etl::span<element_type, etl::dynamic_extent> first(size_t count) const ETL_NOEXCEPT_IF(ETL_NOT_CHECKING_EXTRA)
     {
 #if ETL_USING_CPP11 && ETL_NOT_USING_CPP14 && ETL_USING_EXCEPTIONS && ETL_CHECKING_EXTRA
       return count <= size() ? etl::span<element_type, etl::dynamic_extent>(pbegin, pbegin + count) : throw(ETL_ERROR(span_out_of_range));
@@ -1226,7 +1189,7 @@ namespace etl
     /// Obtains a span that is a view over the last COUNT elements of this span.
     //*************************************************************************
     template <size_t COUNT>
-    ETL_NODISCARD ETL_CONSTEXPR etl::span<element_type, COUNT> last() const ETL_NOEXCEPT_IF(ETL_NOT_USING_EXCEPTIONS || ETL_NOT_CHECKING_EXTRA)
+    ETL_NODISCARD ETL_CONSTEXPR etl::span<element_type, COUNT> last() const ETL_NOEXCEPT_IF(ETL_NOT_CHECKING_EXTRA)
     {
 #if ETL_USING_CPP11 && ETL_NOT_USING_CPP14 && ETL_USING_EXCEPTIONS && ETL_CHECKING_EXTRA
       return COUNT <= size() ? etl::span<element_type, COUNT>(pend - COUNT, pend) : throw(ETL_ERROR(span_out_of_range));
@@ -1240,8 +1203,7 @@ namespace etl
     //*************************************************************************
     /// Obtains a span that is a view over the last count elements of this span.
     //*************************************************************************
-    ETL_NODISCARD ETL_CONSTEXPR etl::span<element_type, etl::dynamic_extent> last(size_t count) const
-      ETL_NOEXCEPT_IF(ETL_NOT_USING_EXCEPTIONS || ETL_NOT_CHECKING_EXTRA)
+    ETL_NODISCARD ETL_CONSTEXPR etl::span<element_type, etl::dynamic_extent> last(size_t count) const ETL_NOEXCEPT_IF(ETL_NOT_CHECKING_EXTRA)
     {
 #if ETL_USING_CPP11 && ETL_NOT_USING_CPP14 && ETL_USING_EXCEPTIONS && ETL_CHECKING_EXTRA
       return count <= size() ? etl::span<element_type, etl::dynamic_extent>(pend - count, pend) : throw(ETL_ERROR(span_out_of_range));
@@ -1259,7 +1221,7 @@ namespace etl
     //*************************************************************************
     template <size_t OFFSET, size_t COUNT = etl::dynamic_extent>
     ETL_NODISCARD ETL_CONSTEXPR etl::span< element_type, COUNT != etl::dynamic_extent ? COUNT : etl::dynamic_extent> subspan() const
-      ETL_NOEXCEPT_IF(ETL_NOT_USING_EXCEPTIONS || ETL_NOT_CHECKING_EXTRA)
+      ETL_NOEXCEPT_IF(ETL_NOT_CHECKING_EXTRA)
     {
   #if ETL_USING_CPP11 && ETL_NOT_USING_CPP14 && ETL_USING_EXCEPTIONS && ETL_CHECKING_EXTRA
       return (OFFSET <= size()) && (COUNT != etl::dynamic_extent ? COUNT <= (size() - OFFSET) : true)
@@ -1303,7 +1265,7 @@ namespace etl
     /// elements of this span.
     //*************************************************************************
     ETL_NODISCARD ETL_CONSTEXPR14 etl::span<element_type, etl::dynamic_extent> subspan(size_t offset, size_t count = etl::dynamic_extent) const
-      ETL_NOEXCEPT_IF(ETL_NOT_USING_EXCEPTIONS || ETL_NOT_CHECKING_EXTRA)
+      ETL_NOEXCEPT_IF(ETL_NOT_CHECKING_EXTRA)
     {
       ETL_ASSERT_CHECK_EXTRA(offset <= size(), ETL_ERROR(span_out_of_range));
       ETL_ASSERT_CHECK_EXTRA(count != etl::dynamic_extent ? count <= (size() - offset) : true, ETL_ERROR(span_out_of_range));
@@ -1409,24 +1371,16 @@ namespace etl
   ETL_CONSTANT size_t span<T, etl::dynamic_extent>::extent;
 
   //*************************************************************************
-  /// Compare two spans for equality.
+  /// Deleted compare two spans for equality.
   //*************************************************************************
   template <typename T1, size_t N1, typename T2, size_t N2>
-  ETL_NODISCARD
-  ETL_CONSTEXPR typename etl::enable_if< etl::is_same<typename etl::remove_cv<T1>::type, typename etl::remove_cv<T2>::type>::value, bool>::type
-    operator==(const etl::span<T1, N1>& lhs, const etl::span<T2, N2>& rhs) ETL_NOEXCEPT
-  {
-    return (lhs.begin() == rhs.begin()) && (lhs.size() == rhs.size());
-  }
+  bool operator==(const etl::span<T1, N1>& lhs, const etl::span<T2, N2>& rhs) ETL_DELETE;
 
   //*************************************************************************
-  /// Compare two spans for inequality.
+  /// Deleted compare two spans for inequality.
   //*************************************************************************
   template <typename T1, size_t N1, typename T2, size_t N2>
-  ETL_NODISCARD ETL_CONSTEXPR bool operator!=(const etl::span<T1, N1>& lhs, const etl::span<T2, N2>& rhs) ETL_NOEXCEPT
-  {
-    return !(lhs == rhs);
-  }
+  bool operator!=(const etl::span<T1, N1>& lhs, const etl::span<T2, N2>& rhs) ETL_DELETE;
 
   //*************************************************************************
   /// Equality function.
@@ -1507,6 +1461,11 @@ namespace etl
   template <typename T, size_t Size>
   span(const std::array<T, Size>&) -> span<const T, Size>;
   #endif
+
+  // Any other type that supports data() and size() member functions
+  template <typename TContainer, typename = etl::enable_if_t<etl::has_data<TContainer>::value && etl::has_size<TContainer>::value
+                                                             && etl::is_lvalue_reference<TContainer&&>::value>>
+  span(TContainer&&) -> span<etl::remove_pointer_t<decltype(etl::declval<TContainer&>().data())>, etl::dynamic_extent>;
 #endif
 
   //*************************************************************************

@@ -70,6 +70,14 @@ namespace etl
   namespace private_variant
   {
     //*******************************************
+    /// Tag for constructing a variant with no alternative.
+    //*******************************************
+    struct valueless_t
+    {
+      explicit ETL_CONSTEXPR valueless_t() {}
+    };
+
+    //*******************************************
     /// Switch-based dispatch for destroy/copy/move.
     /// Replaces the per-instance function pointer with
     /// an inline if-else chain the compiler can optimise
@@ -86,12 +94,23 @@ namespace etl
       static void destroy(char*, size_t) {}
       static void copy(char*, const char*, size_t) {}
       static void move(char*, const char*, size_t) {}
+      static void copy_assign_or_construct(char*, const char*, size_t, bool) {}
+      static void move_assign_or_construct(char*, const char*, size_t, bool) {}
     };
 
     // Recursive case.
     template <size_t Index, typename THead, typename... TRest>
     struct variant_operations<Index, THead, TRest...>
     {
+  #include "diagnostic_uninitialized_push.h"
+      //*************************************************************************
+      // destroy
+      //
+      // GCC can emit a false positive -Wmaybe-uninitialized when this is inlined
+      // into a variant destructor at high optimisation levels, as it cannot
+      // prove that the branch for an inactive alternative is never taken.
+      // The alternative identified by type_id is always fully constructed.
+      //*************************************************************************
       static void destroy(char* data, size_t type_id)
       {
         if (type_id == Index)
@@ -103,6 +122,7 @@ namespace etl
           variant_operations<Index + 1, TRest...>::destroy(data, type_id);
         }
       }
+  #include "diagnostic_pop.h"
 
       static void copy(char* dst, const char* src, size_t type_id)
       {
@@ -128,8 +148,62 @@ namespace etl
         }
       }
 
+      //*************************************************************************
+      // copy_assign_or_construct / move_assign_or_construct
+      //
+      // One dispatch on the source alternative serves both halves of variant
+      // assignment: the alternative is assigned when the destination already
+      // holds it, otherwise it is constructed into storage the caller has
+      // already emptied. Sharing the dispatch keeps variant assignment small.
+      //*************************************************************************
+      static void copy_assign_or_construct(char* dst, const char* src, size_t type_id, bool construct)
+      {
+        if (type_id == Index)
+        {
+          if (construct)
+          {
+            copy_impl(dst, src, etl::integral_constant<bool, etl::is_copy_constructible<THead>::value>{});
+          }
+          else
+          {
+            copy_assign_impl(dst, src, etl::integral_constant<bool, etl::is_copy_assignable<THead>::value>{});
+          }
+        }
+        else
+        {
+          variant_operations<Index + 1, TRest...>::copy_assign_or_construct(dst, src, type_id, construct);
+        }
+      }
+
+      static void move_assign_or_construct(char* dst, const char* src, size_t type_id, bool construct)
+      {
+        if (type_id == Index)
+        {
+          if (construct)
+          {
+            move_impl(dst, src, etl::integral_constant<bool, etl::is_move_constructible<THead>::value>{});
+          }
+          else
+          {
+            move_assign_impl(dst, src, etl::integral_constant<bool, etl::is_move_assignable<THead>::value>{});
+          }
+        }
+        else
+        {
+          variant_operations<Index + 1, TRest...>::move_assign_or_construct(dst, src, type_id, construct);
+        }
+      }
+
     private:
 
+  #include "diagnostic_uninitialized_push.h"
+      //*************************************************************************
+      // The *_impl functions below read the alternative identified by type_id,
+      // which is always fully constructed. GCC can emit a false positive
+      // -Wmaybe-uninitialized when these are inlined at high optimisation
+      // levels, as it cannot prove that the branch for an inactive alternative
+      // is never taken.
+      //*************************************************************************
       static void copy_impl(char* dst, const char* src, etl::true_type)
       {
         ::new (dst) THead(*reinterpret_cast<const THead*>(src));
@@ -143,6 +217,21 @@ namespace etl
       }
 
       static void move_impl(char*, const char*, etl::false_type) {}
+
+      static void copy_assign_impl(char* dst, const char* src, etl::true_type)
+      {
+        *reinterpret_cast<THead*>(dst) = *reinterpret_cast<const THead*>(src);
+      }
+
+      static void copy_assign_impl(char*, const char*, etl::false_type) {}
+
+      static void move_assign_impl(char* dst, const char* src, etl::true_type)
+      {
+        *reinterpret_cast<THead*>(dst) = etl::move(*reinterpret_cast<THead*>(const_cast<char*>(src)));
+      }
+
+      static void move_assign_impl(char*, const char*, etl::false_type) {}
+  #include "diagnostic_pop.h"
     };
 
     //*******************************************
@@ -192,6 +281,75 @@ namespace etl
         : tail(etl::in_place_index_t<Index - 1>{}, etl::forward<T>(value))
       {
       }
+    };
+
+    //****************************************************************************************************
+    /// Helpers for selecting the best conversion candidate for variant value construction.
+    /// Only implicit conversions that do not involve narrowing are considered.
+    //****************************************************************************************************
+    // Used to check for valid conversion that don't include narrowing as array copy-list-initialization excludes narrowing conversions.
+    template <typename T>
+    struct conversion_array
+    {
+      T value[1];
+    };
+
+    // Create a candidate function accepting TAlternative provided it can be constructed from T without narrowing conversions. When the conversion
+    // is valid, the function returns an integral constant representing the index of the alternative type in the variant's type list.
+    template <typename T, size_t Index, typename TAlternative, typename = void>
+    struct conversion_candidate
+    {
+      static void select();
+    };
+
+    template <typename T, size_t Index, typename TAlternative>
+    struct conversion_candidate<T, Index, TAlternative, etl::void_t<decltype(conversion_array<TAlternative>{{etl::declval<T>()}})> >
+    {
+      static etl::integral_constant<size_t, Index> select(TAlternative);
+    };
+
+    // Build all conversion overloads for a given type T across the list of alternative types.
+    template <typename T, size_t Index, typename... TTypes>
+    struct conversion_overloads_impl;
+
+    template <typename T, size_t Index>
+    struct conversion_overloads_impl<T, Index>
+    {
+      static void select();
+    };
+
+    template <typename T, size_t Index, typename THead, typename... TRest>
+    struct conversion_overloads_impl<T, Index, THead, TRest...>
+      : conversion_candidate<T, Index, THead>
+      , conversion_overloads_impl<T, Index + 1U, TRest...>
+    {
+      using conversion_candidate<T, Index, THead>::select;
+      using conversion_overloads_impl<T, Index + 1U, TRest...>::select;
+    };
+
+    template <typename T, typename... TTypes>
+    using conversion_overloads = conversion_overloads_impl<T, 0U, TTypes...>;
+
+    // Select the best alternative type for a given type T.
+    template <typename T, typename... TTypes>
+    using select_alternative_index = decltype(conversion_overloads<T, TTypes...>::select(etl::declval<T>()));
+
+    //*************************************************************************
+    /// Helpers for identifying in-place tags.
+    //*************************************************************************
+    template <typename T>
+    struct is_in_place_tag : etl::false_type
+    {
+    };
+
+    template <typename T>
+    struct is_in_place_tag<etl::in_place_type_t<T> > : etl::true_type
+    {
+    };
+
+    template <size_t Index>
+    struct is_in_place_tag<etl::in_place_index_t<Index> > : etl::true_type
+    {
     };
 
     //*******************************************
@@ -255,7 +413,7 @@ namespace etl
   } // namespace private_variant
 
   /// Definition of variant_npos.
-  constexpr size_t variant_npos = etl::integral_limits<size_t>::max;
+  ETL_INLINE_VAR constexpr size_t variant_npos = etl::integral_limits<size_t>::max;
 
   //***********************************
   // variant. Forward declaration
@@ -314,11 +472,6 @@ namespace etl
   template <typename T, typename... VTypes>
   ETL_CONSTEXPR14 const T&& get(const etl::variant<VTypes...>&& v);
 
-  #if ETL_NOT_USING_CPP17
-    #include "variant_select_do_operator.h"
-    #include "variant_select_do_visitor.h"
-  #endif
-
   constexpr bool operator>(etl::monostate, etl::monostate) ETL_NOEXCEPT
   {
     return false;
@@ -350,7 +503,7 @@ namespace etl
   }
   #endif
 
-  #if ETL_NOT_USING_STL && !defined(ETL_USE_TYPE_TRAITS_BUILTINS)
+  #if ETL_NOT_USING_STL
   template <>
   struct is_copy_constructible<etl::monostate> : public etl::true_type
   {
@@ -431,6 +584,66 @@ namespace etl
       {
       }
 
+      variant_base(const variant_base& other) noexcept(etl::conjunction<etl::is_nothrow_copy_constructible<TTypes>...>::value)
+        : type_id(other.type_id)
+      {
+        if (other.type_id != variant_npos)
+        {
+          variant_operations<0, TTypes...>::copy(data, other.data, other.type_id);
+        }
+      }
+
+      variant_base(variant_base&& other) noexcept(etl::conjunction<etl::is_nothrow_move_constructible<TTypes>...>::value)
+        : type_id(other.type_id)
+      {
+        if (other.type_id != variant_npos)
+        {
+          variant_operations<0, TTypes...>::move(data, other.data, other.type_id);
+        }
+      }
+
+      variant_base& operator=(const variant_base& other) noexcept(etl::conjunction<etl::is_nothrow_copy_constructible<TTypes>...>::value
+                                                                  && etl::conjunction<etl::is_nothrow_copy_assignable<TTypes>...>::value)
+      {
+        if (this != &other)
+        {
+          if ((type_id != variant_npos) && (type_id != other.type_id))
+          {
+            variant_operations<0, TTypes...>::destroy(data, type_id);
+            type_id = variant_npos;
+          }
+
+          if (other.type_id != variant_npos)
+          {
+            variant_operations<0, TTypes...>::copy_assign_or_construct(data, other.data, other.type_id, type_id == variant_npos);
+            type_id = other.type_id;
+          }
+        }
+
+        return *this;
+      }
+
+      variant_base& operator=(variant_base&& other) noexcept(etl::conjunction<etl::is_nothrow_move_constructible<TTypes>...>::value
+                                                             && etl::conjunction<etl::is_nothrow_move_assignable<TTypes>...>::value)
+      {
+        if (this != &other)
+        {
+          if ((type_id != variant_npos) && (type_id != other.type_id))
+          {
+            variant_operations<0, TTypes...>::destroy(data, type_id);
+            type_id = variant_npos;
+          }
+
+          if (other.type_id != variant_npos)
+          {
+            variant_operations<0, TTypes...>::move_assign_or_construct(data, other.data, other.type_id, type_id == variant_npos);
+            type_id = other.type_id;
+          }
+        }
+
+        return *this;
+      }
+
       ~variant_base()
       {
         if (type_id != variant_npos)
@@ -441,40 +654,333 @@ namespace etl
       }
     };
 
-    //***************************************************************************
-    /// variant_base specialisation for trivially destructible types.
-    /// Uses variadic_union storage. Destructor is trivial (defaulted), making
-    /// the variant a literal type eligible for constexpr / ROM placement.
-    /// No operation function pointer is needed since destroy/copy/move are
-    /// all handled without indirection for trivially destructible types.
-    //***************************************************************************
+    //*******************************************
+    /// Trait: are all types trivially copyable?
+    //*******************************************
     template <typename... TTypes>
-    struct variant_base<true, TTypes...>
+    struct are_all_trivially_copyable : etl::conjunction<etl::is_trivially_copyable<TTypes>...>
+    {
+    };
+
+    //***************************************************************************
+    /// Storage and copy/move operations used by the trivially destructible
+    /// variant_base specialisation.
+    /// The general case defines the copy and move operations in terms of the
+    /// operations of the currently active alternative.
+    //***************************************************************************
+    template <bool IsAllTriviallyCopyable, typename... TTypes>
+    struct variant_trivially_destructible_base
     {
       variadic_union<TTypes...> data;
       size_t                    type_id;
 
-      constexpr variant_base() noexcept
+      constexpr variant_trivially_destructible_base() noexcept
         : data()
         , type_id(variant_npos)
       {
       }
 
-      constexpr variant_base(size_t id) noexcept
+      constexpr variant_trivially_destructible_base(size_t id) noexcept
         : data()
         , type_id(id)
       {
       }
 
       template <size_t Index, typename T>
-      constexpr variant_base(etl::in_place_index_t<Index>, T&& value,
-                             size_t id) noexcept(etl::is_nothrow_constructible<etl::nth_type_t<Index, TTypes...>, T>::value)
+      constexpr variant_trivially_destructible_base(etl::in_place_index_t<Index>, T&& value,
+                                                    size_t id) noexcept(etl::is_nothrow_constructible<etl::nth_type_t<Index, TTypes...>, T>::value)
         : data(etl::in_place_index_t<Index>{}, etl::forward<T>(value))
         , type_id(id)
       {
       }
 
-      ~variant_base() = default;
+      variant_trivially_destructible_base(const variant_trivially_destructible_base& other) noexcept(
+        etl::conjunction<etl::is_nothrow_copy_constructible<TTypes>...>::value)
+        : data()
+        , type_id(other.type_id)
+      {
+        copy_construct_from(other);
+      }
+
+      variant_trivially_destructible_base(variant_trivially_destructible_base&& other) noexcept(
+        etl::conjunction<etl::is_nothrow_move_constructible<TTypes>...>::value)
+        : data()
+        , type_id(other.type_id)
+      {
+        move_construct_from(other);
+      }
+
+      variant_trivially_destructible_base&
+        operator=(const variant_trivially_destructible_base& other) noexcept(etl::conjunction<etl::is_nothrow_copy_constructible<TTypes>...>::value
+                                                                             && etl::conjunction<etl::is_nothrow_copy_assignable<TTypes>...>::value)
+      {
+        if (this != &other)
+        {
+          copy_assign_from(other);
+        }
+        return *this;
+      }
+
+      variant_trivially_destructible_base&
+        operator=(variant_trivially_destructible_base&& other) noexcept(etl::conjunction<etl::is_nothrow_move_constructible<TTypes>...>::value
+                                                                        && etl::conjunction<etl::is_nothrow_move_assignable<TTypes>...>::value)
+      {
+        if (this != &other)
+        {
+          move_assign_from(other);
+        }
+        return *this;
+      }
+
+      ~variant_trivially_destructible_base() = default;
+
+    private:
+
+      //*******************************************
+      // Dispatch to the active alternative's own copy/move operations.
+      // The active union member shares its address with the union, so the
+      // raw-pointer dispatch places the new object in the correct storage.
+      //*******************************************
+      void copy_construct_from(const variant_trivially_destructible_base& other)
+      {
+        if (other.type_id != variant_npos)
+        {
+          variant_operations<0, TTypes...>::copy(reinterpret_cast<char*>(&data), reinterpret_cast<const char*>(&other.data), other.type_id);
+        }
+      }
+
+      void move_construct_from(variant_trivially_destructible_base& other)
+      {
+        if (other.type_id != variant_npos)
+        {
+          variant_operations<0, TTypes...>::move(reinterpret_cast<char*>(&data), reinterpret_cast<const char*>(&other.data), other.type_id);
+        }
+      }
+
+      void copy_assign_from(const variant_trivially_destructible_base& other)
+      {
+        if ((type_id != variant_npos) && (type_id != other.type_id))
+        {
+          variant_operations<0, TTypes...>::destroy(reinterpret_cast<char*>(&data), type_id);
+          type_id = variant_npos;
+        }
+
+        if (other.type_id != variant_npos)
+        {
+          variant_operations<0, TTypes...>::copy_assign_or_construct(reinterpret_cast<char*>(&data), reinterpret_cast<const char*>(&other.data),
+                                                                     other.type_id, type_id == variant_npos);
+          type_id = other.type_id;
+        }
+      }
+
+      void move_assign_from(variant_trivially_destructible_base& other)
+      {
+        if ((type_id != variant_npos) && (type_id != other.type_id))
+        {
+          variant_operations<0, TTypes...>::destroy(reinterpret_cast<char*>(&data), type_id);
+          type_id = variant_npos;
+        }
+
+        if (other.type_id != variant_npos)
+        {
+          variant_operations<0, TTypes...>::move_assign_or_construct(reinterpret_cast<char*>(&data), reinterpret_cast<const char*>(&other.data),
+                                                                     other.type_id, type_id == variant_npos);
+          type_id = other.type_id;
+        }
+      }
+    };
+
+    //***************************************************************************
+    /// Specialisation for when all of the types are trivially copyable.
+    /// All of the copy and move operations are defaulted, so that they are
+    /// trivial and the variant itself is trivially copyable. See P0602R4.
+    //***************************************************************************
+    template <typename... TTypes>
+    struct variant_trivially_destructible_base<true, TTypes...>
+    {
+      variadic_union<TTypes...> data;
+      size_t                    type_id;
+
+      constexpr variant_trivially_destructible_base() noexcept
+        : data()
+        , type_id(variant_npos)
+      {
+      }
+
+      constexpr variant_trivially_destructible_base(size_t id) noexcept
+        : data()
+        , type_id(id)
+      {
+      }
+
+      template <size_t Index, typename T>
+      constexpr variant_trivially_destructible_base(etl::in_place_index_t<Index>, T&& value,
+                                                    size_t id) noexcept(etl::is_nothrow_constructible<etl::nth_type_t<Index, TTypes...>, T>::value)
+        : data(etl::in_place_index_t<Index>{}, etl::forward<T>(value))
+        , type_id(id)
+      {
+      }
+
+      variant_trivially_destructible_base(const variant_trivially_destructible_base&)            = default;
+      variant_trivially_destructible_base(variant_trivially_destructible_base&&)                 = default;
+      variant_trivially_destructible_base& operator=(const variant_trivially_destructible_base&) = default;
+      variant_trivially_destructible_base& operator=(variant_trivially_destructible_base&&)      = default;
+      ~variant_trivially_destructible_base()                                                     = default;
+    };
+
+    //***************************************************************************
+    /// variant_base specialisation for trivially destructible types.
+    /// Uses variadic_union storage. Destructor is trivial (defaulted), making
+    /// the variant a literal type eligible for constexpr / ROM placement.
+    /// No operation function pointer is needed since destroy/copy/move are
+    /// all handled without indirection for trivially destructible types.
+    /// The copy and move operations are inherited so that they are trivial
+    /// when every alternative is trivially copyable.
+    //***************************************************************************
+    template <typename... TTypes>
+    struct variant_base<true, TTypes...> : public variant_trivially_destructible_base<are_all_trivially_copyable<TTypes...>::value, TTypes...>
+    {
+      typedef variant_trivially_destructible_base<are_all_trivially_copyable<TTypes...>::value, TTypes...> base_t;
+
+      constexpr variant_base() noexcept
+        : base_t()
+      {
+      }
+
+      constexpr variant_base(size_t id) noexcept
+        : base_t(id)
+      {
+      }
+
+      template <size_t Index, typename T>
+      constexpr variant_base(etl::in_place_index_t<Index>, T&& value,
+                             size_t id) noexcept(etl::is_nothrow_constructible<etl::nth_type_t<Index, TTypes...>, T>::value)
+        : base_t(etl::in_place_index_t<Index>{}, etl::forward<T>(value), id)
+      {
+      }
+    };
+
+    //*******************************************
+    /// Trait: are all types copy constructible?
+    //*******************************************
+    template <typename... TTypes>
+    struct are_all_copy_constructible : etl::conjunction<etl::is_copy_constructible<TTypes>...>
+    {
+    };
+
+    //*******************************************
+    /// Trait: are all types move constructible?
+    //*******************************************
+    template <typename... TTypes>
+    struct are_all_move_constructible : etl::conjunction<etl::is_move_constructible<TTypes>...>
+    {
+    };
+
+    //*******************************************
+    /// Trait: are all types copy assignable?
+    //*******************************************
+    template <typename... TTypes>
+    struct are_all_copy_assignable : etl::conjunction<etl::is_copy_assignable<TTypes>...>
+    {
+    };
+
+    //*******************************************
+    /// Trait: are all types move assignable?
+    //*******************************************
+    template <typename... TTypes>
+    struct are_all_move_assignable : etl::conjunction<etl::is_move_assignable<TTypes>...>
+    {
+    };
+
+    //*******************************************
+    /// Flat base that conditionally deletes the copy and move CONSTRUCTORS.
+    /// Every special member is declared directly (no intermediate bases) so
+    /// that MSVC does not spuriously delete the defaulted move members when a
+    /// sibling/base subobject has a deleted special member.
+    //*******************************************
+    template <bool IsCopyConstructible, bool IsMoveConstructible>
+    struct variant_constructor_control
+    {
+      variant_constructor_control()                                              = default;
+      variant_constructor_control(const variant_constructor_control&)            = default;
+      variant_constructor_control(variant_constructor_control&&)                 = default;
+      variant_constructor_control& operator=(const variant_constructor_control&) = default;
+      variant_constructor_control& operator=(variant_constructor_control&&)      = default;
+    };
+
+    template <>
+    struct variant_constructor_control<false, true>
+    {
+      variant_constructor_control()                                              = default;
+      variant_constructor_control(const variant_constructor_control&)            = delete;
+      variant_constructor_control(variant_constructor_control&&)                 = default;
+      variant_constructor_control& operator=(const variant_constructor_control&) = default;
+      variant_constructor_control& operator=(variant_constructor_control&&)      = default;
+    };
+
+    template <>
+    struct variant_constructor_control<true, false>
+    {
+      variant_constructor_control()                                              = default;
+      variant_constructor_control(const variant_constructor_control&)            = default;
+      variant_constructor_control(variant_constructor_control&&)                 = delete;
+      variant_constructor_control& operator=(const variant_constructor_control&) = default;
+      variant_constructor_control& operator=(variant_constructor_control&&)      = default;
+    };
+
+    template <>
+    struct variant_constructor_control<false, false>
+    {
+      variant_constructor_control()                                              = default;
+      variant_constructor_control(const variant_constructor_control&)            = delete;
+      variant_constructor_control(variant_constructor_control&&)                 = delete;
+      variant_constructor_control& operator=(const variant_constructor_control&) = default;
+      variant_constructor_control& operator=(variant_constructor_control&&)      = default;
+    };
+
+    //*******************************************
+    /// Flat base that conditionally deletes the copy and move ASSIGNMENT
+    /// operators. Every special member is declared directly (see the note on
+    /// variant_constructor_control above).
+    //*******************************************
+    template <bool IsCopyAssignable, bool IsMoveAssignable>
+    struct variant_assignment_control
+    {
+      variant_assignment_control()                                             = default;
+      variant_assignment_control(const variant_assignment_control&)            = default;
+      variant_assignment_control(variant_assignment_control&&)                 = default;
+      variant_assignment_control& operator=(const variant_assignment_control&) = default;
+      variant_assignment_control& operator=(variant_assignment_control&&)      = default;
+    };
+
+    template <>
+    struct variant_assignment_control<false, true>
+    {
+      variant_assignment_control()                                             = default;
+      variant_assignment_control(const variant_assignment_control&)            = default;
+      variant_assignment_control(variant_assignment_control&&)                 = default;
+      variant_assignment_control& operator=(const variant_assignment_control&) = delete;
+      variant_assignment_control& operator=(variant_assignment_control&&)      = default;
+    };
+
+    template <>
+    struct variant_assignment_control<true, false>
+    {
+      variant_assignment_control()                                             = default;
+      variant_assignment_control(const variant_assignment_control&)            = default;
+      variant_assignment_control(variant_assignment_control&&)                 = default;
+      variant_assignment_control& operator=(const variant_assignment_control&) = default;
+      variant_assignment_control& operator=(variant_assignment_control&&)      = delete;
+    };
+
+    template <>
+    struct variant_assignment_control<false, false>
+    {
+      variant_assignment_control()                                             = default;
+      variant_assignment_control(const variant_assignment_control&)            = default;
+      variant_assignment_control(variant_assignment_control&&)                 = default;
+      variant_assignment_control& operator=(const variant_assignment_control&) = delete;
+      variant_assignment_control& operator=(variant_assignment_control&&)      = delete;
     };
   } // namespace private_variant
 
@@ -483,7 +989,13 @@ namespace etl
   ///\ingroup variant
   //***************************************************************************
   template <typename... TTypes>
-  class variant : private private_variant::variant_base<private_variant::are_all_trivially_destructible<TTypes...>::value, TTypes...>
+  class variant
+    : private private_variant::variant_base<private_variant::are_all_trivially_destructible<TTypes...>::value, TTypes...>
+    , private private_variant::variant_constructor_control< private_variant::are_all_copy_constructible<TTypes...>::value,
+                                                            private_variant::are_all_move_constructible<TTypes...>::value>
+    , private private_variant::variant_assignment_control<
+        private_variant::are_all_copy_constructible<TTypes...>::value && private_variant::are_all_copy_assignable<TTypes...>::value,
+        private_variant::are_all_move_constructible<TTypes...>::value && private_variant::are_all_move_assignable<TTypes...>::value>
   {
     using base_type = private_variant::variant_base<private_variant::are_all_trivially_destructible<TTypes...>::value, TTypes...>;
 
@@ -573,43 +1085,57 @@ namespace etl
     /// Construct from a value.
     //***************************************************************************
   #include "diagnostic_uninitialized_push.h"
-    template <typename T, bool Trivial_ = Is_Trivially_Destructible_Suite,
-              etl::enable_if_t<!etl::is_same<etl::remove_cvref_t<T>, variant>::value && !Trivial_, int> = 0>
+    template < typename T, bool Trivial_ = Is_Trivially_Destructible_Suite,
+               etl::enable_if_t< !etl::is_same<etl::remove_cvref_t<T>, variant>::value && !Trivial_
+                                   && !private_variant::is_in_place_tag<etl::remove_cvref_t<T> >::value,
+                                 int>  = 0,
+               size_t AlternativeIndex = private_variant::select_alternative_index<T, TTypes...>::value,
+               typename TAlternative = type_from_index<AlternativeIndex>, etl::enable_if_t<etl::is_constructible<TAlternative, T>::value, int> = 0>
     ETL_CONSTEXPR14 variant(T&& value)
-      : base_type(index_of_type<T>::value)
+      : base_type(AlternativeIndex)
     {
-      static_assert(etl::is_one_of<etl::remove_cvref_t<T>, TTypes...>::value, "Unsupported type");
-
-      construct_in_place<etl::remove_cvref_t<T> >(data, etl::forward<T>(value));
+      construct_in_place<TAlternative>(data, etl::forward<T>(value));
     }
 
-    template <typename T, bool Trivial_ = Is_Trivially_Destructible_Suite,
-              etl::enable_if_t<!etl::is_same<etl::remove_cvref_t<T>, variant>::value && Trivial_, int> = 0>
+    template < typename T, bool Trivial_ = Is_Trivially_Destructible_Suite,
+               etl::enable_if_t<!etl::is_same<etl::remove_cvref_t<T>, variant>::value && Trivial_
+                                  && !private_variant::is_in_place_tag<etl::remove_cvref_t<T> >::value,
+                                int>   = 0,
+               size_t AlternativeIndex = private_variant::select_alternative_index<T, TTypes...>::value,
+               typename TAlternative = type_from_index<AlternativeIndex>, etl::enable_if_t<etl::is_constructible<TAlternative, T>::value, int> = 0 >
     constexpr variant(T&& value)
-      : base_type(etl::in_place_index_t<index_of_type<T>::value>{}, etl::forward<T>(value), index_of_type<T>::value)
+      : base_type(etl::in_place_index_t<AlternativeIndex>{}, etl::forward<T>(value), AlternativeIndex)
     {
-      static_assert(etl::is_one_of<etl::remove_cvref_t<T>, TTypes...>::value, "Unsupported type");
     }
   #include "diagnostic_pop.h"
+
+    //***************************************************************************
+    /// Construct with no alternative.
+    /// The caller is expected to emplace one; until it does the variant is valueless.
+    /// Lets a caller choose the alternative at run time without a temporary variant.
+    //***************************************************************************
+    ETL_CONSTEXPR14 explicit variant(private_variant::valueless_t) ETL_NOEXCEPT
+      : base_type()
+    {
+    }
 
     //***************************************************************************
     /// Construct from arguments.
     //***************************************************************************
   #include "diagnostic_uninitialized_push.h"
-    template <typename T, typename... TArgs, bool Trivial_ = Is_Trivially_Destructible_Suite, etl::enable_if_t<!Trivial_, int> = 0>
+    template <typename T, typename... TArgs, bool Trivial_ = Is_Trivially_Destructible_Suite,
+              etl::enable_if_t<!Trivial_ && etl::is_one_of<etl::remove_cvref_t<T>, TTypes...>::value, int> = 0>
     ETL_CONSTEXPR14 explicit variant(etl::in_place_type_t<T>, TArgs&&... args)
       : base_type(index_of_type<T>::value)
     {
-      static_assert(etl::is_one_of<etl::remove_cvref_t<T>, TTypes...>::value, "Unsupported type");
-
       construct_in_place_args<etl::remove_cvref_t<T> >(data, etl::forward<TArgs>(args)...);
     }
 
-    template <typename T, typename... TArgs, bool Trivial_ = Is_Trivially_Destructible_Suite, etl::enable_if_t<Trivial_, int> = 0>
+    template <typename T, typename... TArgs, bool Trivial_ = Is_Trivially_Destructible_Suite,
+              etl::enable_if_t<Trivial_ && etl::is_one_of<etl::remove_cvref_t<T>, TTypes...>::value, int> = 0>
     constexpr explicit variant(etl::in_place_type_t<T>, TArgs&&... args)
       : base_type(etl::in_place_index_t<index_of_type<T>::value>{}, etl::remove_cvref_t<T>(etl::forward<TArgs>(args)...), index_of_type<T>::value)
     {
-      static_assert(etl::is_one_of<etl::remove_cvref_t<T>, TTypes...>::value, "Unsupported type");
     }
   #include "diagnostic_pop.h"
 
@@ -617,22 +1143,20 @@ namespace etl
     /// Construct from arguments.
     //***************************************************************************
   #include "diagnostic_uninitialized_push.h"
-    template <size_t Index, typename... TArgs, bool Trivial_ = Is_Trivially_Destructible_Suite, etl::enable_if_t<!Trivial_, int> = 0>
+    template <size_t Index, typename... TArgs, bool Trivial_ = Is_Trivially_Destructible_Suite,
+              etl::enable_if_t<!Trivial_ && (Index < sizeof...(TTypes)), int> = 0>
     ETL_CONSTEXPR14 explicit variant(etl::in_place_index_t<Index>, TArgs&&... args)
       : base_type(Index)
     {
       using type = type_from_index<Index>;
-      static_assert(etl::is_one_of<type, TTypes...>::value, "Unsupported type");
-
       construct_in_place_args<type>(data, etl::forward<TArgs>(args)...);
     }
 
-    template <size_t Index, typename... TArgs, bool Trivial_ = Is_Trivially_Destructible_Suite, etl::enable_if_t<Trivial_, int> = 0>
+    template <size_t Index, typename... TArgs, bool Trivial_ = Is_Trivially_Destructible_Suite,
+              etl::enable_if_t<Trivial_ && (Index < sizeof...(TTypes)), int> = 0>
     constexpr explicit variant(etl::in_place_index_t<Index>, TArgs&&... args)
       : base_type(etl::in_place_index_t<Index>{}, type_from_index<Index>(etl::forward<TArgs>(args)...), Index)
     {
-      using type = type_from_index<Index>;
-      static_assert(etl::is_one_of<type, TTypes...>::value, "Unsupported type");
     }
   #include "diagnostic_pop.h"
 
@@ -641,12 +1165,10 @@ namespace etl
       /// Construct from type, initializer_list and arguments.
       //***************************************************************************
     #include "diagnostic_uninitialized_push.h"
-    template <typename T, typename U, typename... TArgs >
+    template <typename T, typename U, typename... TArgs, etl::enable_if_t<etl::is_one_of<etl::remove_cvref_t<T>, TTypes...>::value, int> = 0>
     ETL_CONSTEXPR14 explicit variant(etl::in_place_type_t<T>, std::initializer_list<U> init, TArgs&&... args)
       : base_type(index_of_type<T>::value)
     {
-      static_assert(etl::is_one_of<etl::remove_cvref_t<T>, TTypes...>::value, "Unsupported type");
-
       construct_in_place_args<etl::remove_cvref_t<T> >(data, init, etl::forward<TArgs>(args)...);
     }
     #include "diagnostic_pop.h"
@@ -655,13 +1177,11 @@ namespace etl
       /// Construct from index, initializer_list and arguments.
       //***************************************************************************
     #include "diagnostic_uninitialized_push.h"
-    template <size_t Index, typename U, typename... TArgs >
+    template <size_t Index, typename U, typename... TArgs, etl::enable_if_t<(Index < sizeof...(TTypes)), int> = 0>
     ETL_CONSTEXPR14 explicit variant(etl::in_place_index_t<Index>, std::initializer_list<U> init, TArgs&&... args)
       : base_type(Index)
     {
       using type = type_from_index<Index>;
-      static_assert(etl::is_one_of<type, TTypes...>::value, "Unsupported type");
-
       construct_in_place_args<type>(data, init, etl::forward<TArgs>(args)...);
     }
     #include "diagnostic_pop.h"
@@ -671,31 +1191,13 @@ namespace etl
     /// Copy constructor.
     ///\param other The other variant object to copy.
     //***************************************************************************
-  #include "diagnostic_uninitialized_push.h"
-    ETL_CONSTEXPR14 variant(const variant& other) noexcept(etl::conjunction<etl::is_nothrow_copy_constructible<TTypes>...>::value)
-      : base_type(other.type_id)
-    {
-      if (other.index() != variant_npos)
-      {
-        do_copy_from(other, etl::integral_constant<bool, Is_Trivially_Destructible_Suite>{});
-      }
-    }
-  #include "diagnostic_pop.h"
+    variant(const variant& other) = default;
 
     //***************************************************************************
     /// Move constructor.
     ///\param other The other variant object to copy.
     //***************************************************************************
-  #include "diagnostic_uninitialized_push.h"
-    ETL_CONSTEXPR14 variant(variant&& other) noexcept(etl::conjunction<etl::is_nothrow_move_constructible<TTypes>...>::value)
-      : base_type(other.type_id)
-    {
-      if (other.index() != variant_npos)
-      {
-        do_move_from(other, etl::integral_constant<bool, Is_Trivially_Destructible_Suite>{});
-      }
-    }
-  #include "diagnostic_pop.h"
+    variant(variant&& other) = default;
 
     //***************************************************************************
     /// Destructor.
@@ -707,11 +1209,9 @@ namespace etl
     //***************************************************************************
     /// Emplace by type with variadic constructor parameters.
     //***************************************************************************
-    template <typename T, typename... TArgs>
+    template <typename T, typename... TArgs, etl::enable_if_t<etl::is_one_of<T, TTypes...>::value, int> = 0>
     T& emplace(TArgs&&... args) ETL_NOEXCEPT_IF((etl::is_nothrow_constructible<etl::remove_cvref_t<T>, TArgs...>::value))
     {
-      static_assert(etl::is_one_of<T, TTypes...>::value, "Unsupported type");
-
       using type = etl::remove_cvref_t<T>;
 
       do_destroy();
@@ -726,12 +1226,10 @@ namespace etl
     //***************************************************************************
     /// Emplace by type with variadic constructor parameters.
     //***************************************************************************
-    template <typename T, typename U, typename... TArgs>
+    template <typename T, typename U, typename... TArgs, etl::enable_if_t<etl::is_one_of<T, TTypes...>::value, int> = 0>
     T& emplace(std::initializer_list<U> il, TArgs&&... args)
       ETL_NOEXCEPT_IF((etl::is_nothrow_constructible<etl::remove_cvref_t<T>, std::initializer_list<U>, TArgs...>::value))
     {
-      static_assert(etl::is_one_of<T, TTypes...>::value, "Unsupported type");
-
       using type = etl::remove_cvref_t<T>;
 
       do_destroy();
@@ -746,12 +1244,10 @@ namespace etl
     //***************************************************************************
     /// Emplace by index with variadic constructor parameters.
     //***************************************************************************
-    template <size_t Index, typename... TArgs>
+    template <size_t Index, typename... TArgs, etl::enable_if_t<(Index < sizeof...(TTypes)), int> = 0>
     typename etl::variant_alternative_t<Index, variant<TTypes...> >& emplace(TArgs&&... args)
       ETL_NOEXCEPT_IF((etl::is_nothrow_constructible<type_from_index<Index>, TArgs...>::value))
     {
-      static_assert(Index < sizeof...(TTypes), "Index out of range");
-
       using type = type_from_index<Index>;
 
       do_destroy();
@@ -766,12 +1262,10 @@ namespace etl
     //***************************************************************************
     /// Emplace by index with variadic constructor parameters.
     //***************************************************************************
-    template <size_t Index, typename U, typename... TArgs>
+    template <size_t Index, typename U, typename... TArgs, etl::enable_if_t<(Index < sizeof...(TTypes)), int> = 0>
     typename etl::variant_alternative_t<Index, variant<TTypes...> >& emplace(std::initializer_list<U> il, TArgs&&... args)
       ETL_NOEXCEPT_IF((etl::is_nothrow_constructible<type_from_index<Index>, std::initializer_list<U>, TArgs...>::value))
     {
-      static_assert(Index < sizeof...(TTypes), "Index out of range");
-
       using type = type_from_index<Index>;
 
       do_destroy();
@@ -787,42 +1281,15 @@ namespace etl
     /// Move assignment operator for type.
     ///\param value The value to assign.
     //***************************************************************************
-    template <typename T, etl::enable_if_t<!etl::is_same<etl::remove_cvref_t<T>, variant>::value, int> = 0>
+    template < typename T, etl::enable_if_t<!etl::is_same<etl::remove_cvref_t<T>, variant>::value, int> = 0,
+               size_t AlternativeIndex = private_variant::select_alternative_index<T, TTypes...>::value,
+               typename TAlternative = type_from_index<AlternativeIndex>, etl::enable_if_t<etl::is_constructible<TAlternative, T>::value, int> = 0>
     variant& operator=(T&& value)
     {
-      using type = etl::remove_cvref_t<T>;
-
-      static_assert(etl::is_one_of<type, TTypes...>::value, "Unsupported type");
-
       do_destroy();
-      do_construct<type>(etl::forward<T>(value));
+      do_construct<TAlternative>(etl::forward<T>(value));
 
-      type_id = index_of_type<type>::value;
-
-      return *this;
-    }
-
-    //***************************************************************************
-    /// Assignment operator for variant type.
-    ///\param other The variant to assign.
-    //***************************************************************************
-    variant& operator=(const variant& other) ETL_NOEXCEPT_IF((etl::conjunction<etl::is_nothrow_copy_constructible<TTypes>...>::value))
-    {
-      if (this != &other)
-      {
-        if (other.index() == variant_npos)
-        {
-          type_id = variant_npos;
-        }
-        else
-        {
-          do_destroy();
-
-          do_copy_from(other, etl::integral_constant<bool, Is_Trivially_Destructible_Suite>{});
-
-          type_id = other.type_id;
-        }
-      }
+      type_id = AlternativeIndex;
 
       return *this;
     }
@@ -831,26 +1298,13 @@ namespace etl
     /// Assignment operator for variant type.
     ///\param other The variant to assign.
     //***************************************************************************
-    variant& operator=(variant&& other) ETL_NOEXCEPT_IF((etl::conjunction<etl::is_nothrow_move_constructible<TTypes>...>::value))
-    {
-      if (this != &other)
-      {
-        if (other.index() == variant_npos)
-        {
-          type_id = variant_npos;
-        }
-        else
-        {
-          do_destroy();
+    variant& operator=(const variant& other) = default;
 
-          do_move_from(other, etl::integral_constant<bool, Is_Trivially_Destructible_Suite>{});
-
-          type_id = other.type_id;
-        }
-      }
-
-      return *this;
-    }
+    //***************************************************************************
+    /// Move assignment operator for variant type.
+    ///\param other The variant to assign.
+    //***************************************************************************
+    variant& operator=(variant&& other) = default;
 
     //***************************************************************************
     /// Checks whether the variant doesn't contain a valid value.
@@ -1084,6 +1538,8 @@ namespace etl
     void do_destroy()
     {
       do_destroy_impl(etl::integral_constant<bool, Is_Trivially_Destructible_Suite>{});
+
+      type_id = variant_npos;
     }
 
     void do_destroy_impl(etl::integral_constant<bool, true>)
@@ -1149,36 +1605,6 @@ namespace etl
       ::new (static_cast<char*>(data)) T(etl::forward<U>(value));
     }
 
-    //***************************************************************************
-    /// Copy from another variant.
-    //***************************************************************************
-    void do_copy_from(const variant& other, etl::integral_constant<bool, true>)
-    {
-      // Trivially destructible: copy via memcpy to avoid issues with non-trivial copy assignment in union.
-      memcpy(static_cast<void*>(&data), static_cast<const void*>(&other.data), sizeof(data));
-    }
-
-    void do_copy_from(const variant& other, etl::integral_constant<bool, false>)
-    {
-      // Non-trivially destructible: use switch-based dispatch.
-      private_variant::variant_operations<0, TTypes...>::copy(data, other.data, other.type_id);
-    }
-
-    //***************************************************************************
-    /// Move from another variant.
-    //***************************************************************************
-    void do_move_from(variant& other, etl::integral_constant<bool, true>)
-    {
-      // Trivially destructible: copy via memcpy (trivial move == copy).
-      memcpy(static_cast<void*>(&data), static_cast<const void*>(&other.data), sizeof(data));
-    }
-
-    void do_move_from(variant& other, etl::integral_constant<bool, false>)
-    {
-      // Non-trivially destructible: use switch-based dispatch.
-      private_variant::variant_operations<0, TTypes...>::move(data, other.data, other.type_id);
-    }
-
   #if ETL_USING_CPP17 && !defined(ETL_VARIANT_FORCE_CPP11)
     //***************************************************************************
     /// Call the relevant visitor by attempting each one.
@@ -1197,25 +1623,6 @@ namespace etl
     {
       (attempt_visitor<I>(visitor) || ...);
     }
-  #else
-    //***************************************************************************
-    /// Call the relevant visitor.
-    //***************************************************************************
-    template <size_t NTypes, typename TVisitor>
-    void do_visitor(TVisitor& visitor)
-    {
-      etl::private_variant::select_do_visitor<NTypes>::do_visitor(*this, visitor);
-    }
-
-    //***************************************************************************
-    /// Call the relevant visitor.
-    //***************************************************************************
-    template <size_t NTypes, typename TVisitor>
-    void do_visitor(TVisitor& visitor) const
-    {
-      etl::private_variant::select_do_visitor<NTypes>::do_visitor(*this, visitor);
-    }
-  #endif
 
     //***************************************************************************
     /// Attempt to call a visitor.
@@ -1259,6 +1666,81 @@ namespace etl
       }
     }
 
+  #else
+
+    //***************************************************************************
+    /// Call the relevant visitor.
+    //***************************************************************************
+    template <size_t NTypes, typename TVisitor>
+    void do_visitor(TVisitor& visitor)
+    {
+      do_visitor_at(visitor, etl::make_index_sequence<NTypes>{});
+    }
+
+    //***************************************************************************
+    /// Call the relevant visitor.
+    //***************************************************************************
+    template <size_t NTypes, typename TVisitor>
+    void do_visitor(TVisitor& visitor) const
+    {
+      do_visitor_at(visitor, etl::make_index_sequence<NTypes>{});
+    }
+
+    //***************************************************************************
+    /// Base case: exactly one index remains.
+    /// Check Index against this->index() to see if it's actually the match.
+    //***************************************************************************
+    template <typename TVisitor, size_t Index>
+    void do_visitor_at(TVisitor& visitor, etl::index_sequence<Index>)
+    {
+      if (Index == index())
+      {
+        visitor.visit(etl::get<Index>(*this));
+      }
+    }
+
+    template <typename TVisitor, size_t Index>
+    void do_visitor_at(TVisitor& visitor, etl::index_sequence<Index>) const
+    {
+      if (Index == index())
+      {
+        visitor.visit(etl::get<Index>(*this));
+      }
+    }
+
+    //***************************************************************************
+    /// Recursive case: check Index against this->index(), otherwise defer.
+    //***************************************************************************
+    template <typename TVisitor, size_t Index, size_t Index2, size_t... Rest>
+    void do_visitor_at(TVisitor& visitor, etl::index_sequence<Index, Index2, Rest...>)
+    {
+      if (Index == index())
+      {
+        visitor.visit(etl::get<Index>(*this));
+      }
+      else
+      {
+        do_visitor_at(visitor, etl::index_sequence<Index2, Rest...>{});
+      }
+    }
+
+    //***************************************************************************
+    /// Recursive case: check Index against this->index(), otherwise defer.
+    //***************************************************************************
+    template <typename TVisitor, size_t Index, size_t Index2, size_t... Rest>
+    void do_visitor_at(TVisitor& visitor, etl::index_sequence<Index, Index2, Rest...>) const
+    {
+      if (Index == index())
+      {
+        visitor.visit(etl::get<Index>(*this));
+      }
+      else
+      {
+        do_visitor_at(visitor, etl::index_sequence<Index2, Rest...>{});
+      }
+    }
+  #endif
+
   #if ETL_USING_CPP17 && !defined(ETL_VARIANT_FORCE_CPP11)
     //***************************************************************************
     /// Call the relevant visitor by attempting each one.
@@ -1277,53 +1759,6 @@ namespace etl
     {
       (attempt_operator<I>(visitor) || ...);
     }
-  #else
-    //***************************************************************************
-    /// Call the relevant operator.
-    //***************************************************************************
-    template <size_t NTypes, typename TVisitor>
-    void do_operator(TVisitor& visitor)
-    {
-    #if defined(ETL_VARIANT_CPP11_MAX_8_TYPES)
-      ETL_STATIC_ASSERT(sizeof...(TTypes) <= 8U, "ETL_VARIANT_CPP11_MAX_8_TYPES - Only a maximum of 8 types are allowed in this variant");
-    #endif
-
-    #if defined(ETL_VARIANT_CPP11_MAX_16_TYPES)
-      ETL_STATIC_ASSERT(sizeof...(TTypes) <= 16U, "ETL_VARIANT_CPP11_MAX_16_TYPES - Only a maximum of 16 types are allowed in this variant");
-    #endif
-
-    #if defined(ETL_VARIANT_CPP11_MAX_24_TYPES)
-      ETL_STATIC_ASSERT(sizeof...(TTypes) <= 24U, "ETL_VARIANT_CPP11_MAX_24_TYPES - Only a maximum of 24 types are allowed in this variant");
-    #endif
-
-      ETL_STATIC_ASSERT(sizeof...(TTypes) <= 32U, "A maximum of 32 types are allowed in this variant");
-
-      etl::private_variant::select_do_operator<NTypes>::do_operator(*this, visitor);
-    }
-
-    //***************************************************************************
-    /// Call the relevant operator.
-    //***************************************************************************
-    template <size_t NTypes, typename TVisitor>
-    void do_operator(TVisitor& visitor) const
-    {
-    #if defined(ETL_VARIANT_CPP11_MAX_8_TYPES)
-      ETL_STATIC_ASSERT(sizeof...(TTypes) <= 8U, "ETL_VARIANT_CPP11_MAX_8_TYPES - Only a maximum of 8 types are allowed in this variant");
-    #endif
-
-    #if defined(ETL_VARIANT_CPP11_MAX_16_TYPES)
-      ETL_STATIC_ASSERT(sizeof...(TTypes) <= 16U, "ETL_VARIANT_CPP11_MAX_16_TYPES - Only a maximum of 16 types are allowed in this variant");
-    #endif
-
-    #if defined(ETL_VARIANT_CPP11_MAX_24_TYPES)
-      ETL_STATIC_ASSERT(sizeof...(TTypes) <= 24U, "ETL_VARIANT_CPP11_MAX_24_TYPES - Only a maximum of 24 types are allowed in this variant");
-    #endif
-
-      ETL_STATIC_ASSERT(sizeof...(TTypes) <= 32U, "A maximum of 32 types are allowed in this variant");
-
-      etl::private_variant::select_do_operator<NTypes>::do_operator(*this, visitor);
-    }
-  #endif
 
     //***************************************************************************
     /// Attempt to call a visitor.
@@ -1360,6 +1795,81 @@ namespace etl
         return false;
       }
     }
+
+  #else
+
+    //***************************************************************************
+    /// Call the relevant visitor.
+    //***************************************************************************
+    template <size_t NTypes, typename TVisitor>
+    void do_operator(TVisitor& visitor)
+    {
+      do_operator_at(visitor, etl::make_index_sequence<NTypes>{});
+    }
+
+    //***************************************************************************
+    /// Call the relevant visitor.
+    //***************************************************************************
+    template <size_t NTypes, typename TVisitor>
+    void do_operator(TVisitor& visitor) const
+    {
+      do_operator_at(visitor, etl::make_index_sequence<NTypes>{});
+    }
+
+    //***************************************************************************
+    /// Base case: exactly one index remains.
+    /// Check Index against this->index() to see if it's actually the match.
+    //***************************************************************************
+    template <typename TVisitor, size_t Index>
+    void do_operator_at(TVisitor& visitor, etl::index_sequence<Index>)
+    {
+      if (Index == index())
+      {
+        visitor(etl::get<Index>(*this));
+      }
+    }
+
+    template <typename TVisitor, size_t Index>
+    void do_operator_at(TVisitor& visitor, etl::index_sequence<Index>) const
+    {
+      if (Index == index())
+      {
+        visitor(etl::get<Index>(*this));
+      }
+    }
+
+    //***************************************************************************
+    /// Recursive case: check Index against this->index(), otherwise defer.
+    //***************************************************************************
+    template <typename TVisitor, size_t Index, size_t Index2, size_t... Rest>
+    void do_operator_at(TVisitor& visitor, etl::index_sequence<Index, Index2, Rest...>)
+    {
+      if (Index == index())
+      {
+        visitor(etl::get<Index>(*this));
+      }
+      else
+      {
+        do_operator_at(visitor, etl::index_sequence<Index2, Rest...>{});
+      }
+    }
+
+    //***************************************************************************
+    /// Recursive case: check Index against this->index(), otherwise defer.
+    //***************************************************************************
+    template <typename TVisitor, size_t Index, size_t Index2, size_t... Rest>
+    void do_operator_at(TVisitor& visitor, etl::index_sequence<Index, Index2, Rest...>) const
+    {
+      if (Index == index())
+      {
+        visitor(etl::get<Index>(*this));
+      }
+      else
+      {
+        do_operator_at(visitor, etl::index_sequence<Index2, Rest...>{});
+      }
+    }
+  #endif
 
     //***************************************************************************
     /// Get a reference to the stored value by index.
@@ -1717,8 +2227,8 @@ namespace etl
   //***************************************************************************
   namespace private_variant
   {
-    template <typename TRet, typename TCallable, typename TVariant, size_t tIndex, typename TNext, typename... TVariants>
-    static ETL_CONSTEXPR14 TRet do_visit_single(TCallable&& f, TVariant&& v, TNext&&, TVariants&&... vs);
+    template <typename TReturn, typename TCallable, typename TVariant, size_t tIndex, typename TNext, typename... TVariants>
+    static ETL_CONSTEXPR14 TReturn do_visit_single(TCallable&& f, TVariant&& v, TNext&&, TVariants&&... vs);
 
     //***************************************************************************
     /// Dummy-struct used to indicate that the return type should be auto-deduced
@@ -1769,8 +2279,8 @@ namespace etl
       using type = common_type_t<TToInject<var_type<tAltIndices> >...>;
     };
 
-    template <template <typename...> class TToInject, size_t... tAltIndices, typename TCur, typename TNext, typename... TVs>
-    struct visit_result_helper<TToInject, index_sequence<tAltIndices...>, TCur, TNext, TVs...>
+    template <template <typename...> class TToInject, size_t... tAltIndices, typename TCur, typename TNext, typename... TVarRest>
+    struct visit_result_helper<TToInject, index_sequence<tAltIndices...>, TCur, TNext, TVarRest...>
     {
       template <size_t tIndex>
       using var_type = rlref_copy<TCur, variant_alternative_t<tIndex, remove_reference_t<TCur> > >;
@@ -1781,7 +2291,7 @@ namespace etl
         template <typename... TNextInj>
         using next_inject = TToInject<var_type<tIndex>, TNextInj...>;
         using recursive_result =
-          typename visit_result_helper<next_inject, make_index_sequence<variant_size<remove_reference_t<TNext> >::value>, TNext, TVs...>::type;
+          typename visit_result_helper<next_inject, make_index_sequence<variant_size<remove_reference_t<TNext> >::value>, TNext, TVarRest...>::type;
       };
 
       using type = common_type_t<typename next_inject_wrap<tAltIndices>::recursive_result...>;
@@ -1792,10 +2302,10 @@ namespace etl
     /// type from calls to function object with all possible permutations of variant
     /// alternatives. Shortcuts to first argument unless it is 'visit_auto_return'.
     //***************************************************************************
-    template <typename TRet, typename...>
+    template <typename TReturn, typename...>
     struct visit_result
     {
-      using type = TRet;
+      using type = TReturn;
     };
 
     template <typename TCallable, typename T1, typename... Ts>
@@ -1814,58 +2324,71 @@ namespace etl
     /// Makes a call to TCallable using tIndex alternative to the variant.
     /// Instantiated as function pointer in the `do_visit` function.
     //***************************************************************************
-    template <typename TRet, typename TCallable, typename TVariant, size_t tIndex>
-    constexpr TRet do_visit_single(TCallable&& f, TVariant&& v)
+    template <typename TReturn, typename TCallable, typename TVariant, size_t tIndex>
+    constexpr TReturn do_visit_single(TCallable&& f, TVariant&& v)
     {
       return static_cast<TCallable&&>(f)(etl::get<tIndex>(static_cast<TVariant&&>(v)));
     }
 
     //***************************************************************************
-    /// Helper to instantiate the function pointers needed for the "jump table".
-    /// Embeds the 'TVarRest' (remaining variants) into its type to come around
-    /// the "double expansion" otherwise needed in "do_visit".
+    /// Recursive dispatch: compares the runtime index against each candidate in
+    /// turn and calls do_visit_single directly - no function-pointer table.
+    /// Base case: exactly one index remains, so it's assumed to be the match
+    /// (the ETL_ASSERT in do_visit guarantees v.index() is valid).
     //***************************************************************************
-    template <typename TRet, typename TCallable, typename TCurVariant, typename... TVarRest>
-    struct do_visit_helper
+    template <typename TReturn, typename TCallable, typename TVariant, size_t tIndex, typename... TVarRest>
+    static ETL_CONSTEXPR14 TReturn do_visit_at(TCallable&& f, TVariant&& v, index_sequence<tIndex>, TVarRest&&... variants)
     {
-      using function_pointer = add_pointer_t<TRet(TCallable&&, TCurVariant&&, TVarRest&&...)>;
+      return do_visit_single<TReturn, TCallable, TVariant, tIndex, TVarRest...>(static_cast<TCallable&&>(f), static_cast<TVariant&&>(v),
+                                                                                static_cast<TVarRest&&>(variants)...);
+    }
 
-      template <size_t tIndex>
-      static constexpr function_pointer fptr() ETL_NOEXCEPT
+    //***************************************************************************
+    /// Recursive case: check tIndex against v.index(), otherwise defer to the
+    /// rest of the sequence.
+    //***************************************************************************
+    template <typename TReturn, typename TCallable, typename TVariant, size_t tIndex, size_t tIndex2, size_t... tRest, typename... TVarRest>
+    static ETL_CONSTEXPR14 TReturn do_visit_at(TCallable&& f, TVariant&& v, index_sequence<tIndex, tIndex2, tRest...>, TVarRest&&... variants)
+    {
+      if (v.index() == tIndex)
       {
-        return &do_visit_single<TRet, TCallable, TCurVariant, tIndex, TVarRest...>;
+        return do_visit_single<TReturn, TCallable, TVariant, tIndex, TVarRest...>(static_cast<TCallable&&>(f), static_cast<TVariant&&>(v),
+                                                                                  static_cast<TVarRest&&>(variants)...);
       }
-    };
+      else
+      {
+        return do_visit_at<TReturn, TCallable, TVariant>(static_cast<TCallable&&>(f), static_cast<TVariant&&>(v), index_sequence<tIndex2, tRest...>{},
+                                                         static_cast<TVarRest&&>(variants)...);
+      }
+    }
 
     //***************************************************************************
     /// Dispatch current variant into recursive calls to dispatch the rest.
     //***************************************************************************
-    template <typename TRet, typename TCallable, typename TVariant, size_t... tIndices, typename... TVarRest>
-    static ETL_CONSTEXPR14 TRet do_visit(TCallable&& f, TVariant&& v, index_sequence<tIndices...>, TVarRest&&... variants)
+    template <typename TReturn, typename TCallable, typename TVariant, size_t... tIndices, typename... TVarRest>
+    static ETL_CONSTEXPR14 TReturn do_visit(TCallable&& f, TVariant&& v, index_sequence<tIndices...> seq, TVarRest&&... variants)
     {
       ETL_ASSERT(!v.valueless_by_exception(), ETL_ERROR(bad_variant_access));
 
-      using helper_t = do_visit_helper<TRet, TCallable, TVariant, TVarRest...>;
-      using func_ptr = typename helper_t::function_pointer;
-
-      constexpr func_ptr jmp_table[]{helper_t::template fptr<tIndices>()...};
-
-      return jmp_table[v.index()](static_cast<TCallable&&>(f), static_cast<TVariant&&>(v), static_cast<TVarRest&&>(variants)...);
+      return do_visit_at<TReturn, TCallable, TVariant>(static_cast<TCallable&&>(f), static_cast<TVariant&&>(v), seq,
+                                                       static_cast<TVarRest&&>(variants)...);
     }
 
-    template <typename TRet, typename TCallable, typename TVariant, typename... TVs>
-    static ETL_CONSTEXPR14 TRet visit(TCallable&& f, TVariant&& v, TVs&&... vs)
+    //***************************************************************************
+    ///
+    //***************************************************************************
+    template <typename TReturn, typename TCallable, typename TVariant, typename... TVs>
+    static ETL_CONSTEXPR14 TReturn visit(TCallable&& f, TVariant&& v, TVs&&... vs)
     {
       constexpr size_t variants = etl::variant_size<typename remove_reference<TVariant>::type>::value;
-      return private_variant::do_visit<TRet>(static_cast<TCallable&&>(f), static_cast<TVariant&&>(v), make_index_sequence<variants>{},
-                                             static_cast<TVs&&>(vs)...);
+      return do_visit<TReturn>(static_cast<TCallable&&>(f), static_cast<TVariant&&>(v), make_index_sequence<variants>{}, static_cast<TVs&&>(vs)...);
     }
 
     //***************************************************************************
     /// Allows constexpr operation in c++14, otherwise acts like a lambda to
     /// bind a variant "get" to an argument for "TCallable".
     //***************************************************************************
-    template <typename TRet, typename TCallable, typename TVariant, size_t tIndex>
+    template <typename TReturn, typename TCallable, typename TVariant, size_t tIndex>
     class constexpr_visit_closure
     {
       add_pointer_t<TCallable> callable_;
@@ -1880,17 +2403,17 @@ namespace etl
       }
 
       template <typename... Ts>
-      ETL_CONSTEXPR14 TRet operator()(Ts&&... args) const
+      ETL_CONSTEXPR14 TReturn operator()(Ts&&... args) const
       {
         return static_cast<TCallable&&>(*callable_)(get<tIndex>(static_cast<TVariant&&>(*variant_)), static_cast<Ts&&>(args)...);
       }
     };
 
-    template <typename TRet, typename TCallable, typename TVariant, size_t tIndex, typename TNext, typename... TVariants>
-    static ETL_CONSTEXPR14 TRet do_visit_single(TCallable&& f, TVariant&& v, TNext&& next, TVariants&&... vs)
+    template <typename TReturn, typename TCallable, typename TVariant, size_t tIndex, typename TNext, typename... TVariants>
+    static ETL_CONSTEXPR14 TReturn do_visit_single(TCallable&& f, TVariant&& v, TNext&& next, TVariants&&... vs)
     {
-      return private_variant::visit<TRet>(
-        constexpr_visit_closure<TRet, TCallable, TVariant, tIndex>(static_cast<TCallable&&>(f), static_cast<TVariant&&>(v)),
+      return private_variant::visit<TReturn>(
+        constexpr_visit_closure<TReturn, TCallable, TVariant, tIndex>(static_cast<TCallable&&>(f), static_cast<TVariant&&>(v)),
         static_cast<TNext&&>(next), static_cast<TVariants&&>(vs)...);
     }
 
@@ -1900,8 +2423,8 @@ namespace etl
   /// C++11/14 compatible etl::visit for etl::variant. Supports both c++17
   /// "auto return type" signature and c++20 explicit template return type.
   //***************************************************************************
-  template <typename TRet           = private_variant::visit_auto_return, typename... TVariants, typename TCallable,
-            typename TDeducedReturn = private_variant::visit_result_t<TRet, TCallable, TVariants...> >
+  template <typename TReturn        = private_variant::visit_auto_return, typename... TVariants, typename TCallable,
+            typename TDeducedReturn = private_variant::visit_result_t<TReturn, TCallable, TVariants...> >
   static ETL_CONSTEXPR14 TDeducedReturn visit(TCallable&& f, TVariants&&... vs)
   {
     return private_variant::visit<TDeducedReturn>(static_cast<TCallable&&>(f), static_cast<TVariants&&>(vs)...);
